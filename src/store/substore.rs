@@ -24,6 +24,17 @@ const STALE_TAG_VALUE_DELETED: u8 = 2;
 /// Cap per-commit online pruning work so block commit latency stays O(1).
 const MAX_PRUNE_ENTRIES_PER_COMMIT: usize = 2048;
 
+/// Reserved metadata key prefix in the `config` CF for `LatestOnly` layout.
+pub(crate) const STORAGE_LAYOUT_KEY: &[u8] = b"\0storage-layout";
+pub(crate) const STORAGE_LAYOUT_LATEST_ONLY: &[u8] = b"latest-only";
+
+pub(crate) fn latest_version_config_key(prefix: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(16 + prefix.len());
+    key.extend_from_slice(b"\0latest-version:");
+    key.extend_from_slice(prefix.as_bytes());
+    key
+}
+
 /// Specifies the configuration of a substore, which is a prefixed subset of
 /// the main store with its own merkle tree, nonverifiable data, preimage index, etc.
 #[derive(Debug, Eq, PartialEq, PartialOrd, Ord, Hash)]
@@ -175,6 +186,51 @@ impl SubstoreConfig {
         let node_key = DbNodeKey::decode(&raw_key)?.into_inner();
         Ok(Some(node_key.version()))
     }
+
+    pub(crate) fn latest_version_in_place_from_db(
+        &self,
+        db_handle: &Arc<rocksdb::DB>,
+    ) -> Result<Option<jmt::Version>> {
+        let cf_config = db_handle
+            .cf_handle("config")
+            .expect("config column family must exist");
+        let key = latest_version_config_key(&self.prefix);
+        match db_handle.get_cf(cf_config, key)? {
+            Some(bytes) if bytes.len() == 8 => {
+                let raw: [u8; 8] = bytes.as_slice().try_into().expect("checked len == 8");
+                Ok(Some(u64::from_be_bytes(raw)))
+            }
+            Some(bytes) => anyhow::bail!(
+                "corrupt latest-version metadata for substore '{}': {} bytes",
+                self.prefix,
+                bytes.len()
+            ),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn latest_version_in_place_from_snapshot(
+        &self,
+        db_handle: &Arc<rocksdb::DB>,
+        snapshot: &RocksDbSnapshot,
+    ) -> Result<Option<jmt::Version>> {
+        let cf_config = db_handle
+            .cf_handle("config")
+            .expect("config column family must exist");
+        let key = latest_version_config_key(&self.prefix);
+        match snapshot.get_cf(cf_config, key)? {
+            Some(bytes) if bytes.len() == 8 => {
+                let raw: [u8; 8] = bytes.as_slice().try_into().expect("checked len == 8");
+                Ok(Some(u64::from_be_bytes(raw)))
+            }
+            Some(bytes) => anyhow::bail!(
+                "corrupt latest-version metadata for substore '{}': {} bytes",
+                self.prefix,
+                bytes.len()
+            ),
+            None => Ok(None),
+        }
+    }
 }
 
 impl Display for SubstoreConfig {
@@ -192,6 +248,10 @@ pub struct SubstoreSnapshot {
     pub(crate) config: Arc<SubstoreConfig>,
     pub(crate) rocksdb_snapshot: Arc<RocksDbSnapshot>,
     pub(crate) version: jmt::Version,
+    /// Latest committed version visible in `rocksdb_snapshot` (equals `version`
+    /// for read snapshots; equals `old_substore_version` during commit).
+    pub(crate) committed_version: jmt::Version,
+    pub(crate) in_place: bool,
     pub(crate) db: Arc<rocksdb::DB>,
     pub(crate) node_cache: Option<Arc<JmtNodeCache>>,
 }
@@ -263,6 +323,13 @@ impl TreeReader for SubstoreSnapshot {
     ) -> Result<Option<jmt::OwnedValue>> {
         let cf_jmt_values = self.config.cf_jmt_values(&self.db);
 
+        if self.in_place {
+            return match self.rocksdb_snapshot.get_cf(cf_jmt_values, key_hash.0)? {
+                Some(v) => Ok(BorshDeserialize::try_from_slice(v.as_ref())?),
+                None => Ok(None),
+            };
+        }
+
         // Prefix ranges exclude the upper bound in the iterator result.
         // This means that when requesting the largest possible version, there
         // is no way to specify a range that is inclusive of `u64::MAX`.
@@ -303,20 +370,30 @@ impl TreeReader for SubstoreSnapshot {
 
     /// Gets node given a node key. Returns `None` if the node does not exist.
     fn get_node_option(&self, node_key: &NodeKey) -> Result<Option<Node>> {
+        if self.in_place
+            && (self.committed_version == u64::MAX || node_key.version() > self.committed_version)
+        {
+            return Ok(None);
+        }
+
         if let Some(cache) = &self.node_cache {
             if let Some(node) = cache.get(&self.config.prefix, node_key) {
                 return Ok(Some(node));
             }
         }
 
-        let db_node_key = DbNodeKey::from(node_key.clone());
         tracing::trace!(?node_key);
 
         let cf_jmt = self.config.cf_jmt(&self.db);
+        let raw_key = if self.in_place {
+            NodeKey::encode_unversioned_path(node_key.nibble_path())
+        } else {
+            DbNodeKey::from(node_key.clone()).encode()?
+        };
         let value = self
             .rocksdb_snapshot
-            .get_cf(cf_jmt, db_node_key.encode()?)?
-            .map(|db_slice| Node::try_from_slice(&db_slice))
+            .get_cf(cf_jmt, raw_key)?
+            .map(|db_slice| Node::decode_compat(&db_slice))
             .transpose()?;
 
         if let (Some(cache), Some(node)) = (&self.node_cache, &value) {
@@ -328,6 +405,9 @@ impl TreeReader for SubstoreSnapshot {
     }
 
     fn get_rightmost_leaf(&self) -> Result<Option<(NodeKey, LeafNode)>> {
+        if self.in_place {
+            return Ok(None);
+        }
         let cf_jmt = self.config.cf_jmt(&self.db);
         let mut iter = self.rocksdb_snapshot.raw_iterator_cf(cf_jmt);
         iter.seek_to_last();
@@ -337,7 +417,7 @@ impl TreeReader for SubstoreSnapshot {
                 DbNodeKey::decode(iter.key().expect("all DB entries should have a key"))?
                     .into_inner();
             let node =
-                Node::try_from_slice(iter.value().expect("all DB entries should have a value"))?;
+                Node::decode_compat(iter.value().expect("all DB entries should have a value"))?;
 
             if let Node::Leaf(leaf_node) = node {
                 return Ok(Some((node_key, leaf_node)));
@@ -412,35 +492,85 @@ impl SubstoreStorage {
                         let skip_key = |(keyhash, _key, some_value)| (keyhash, some_value);
 
                         let (root_hash, batch) = if perform_migration {
+                            if matches!(retention, RetentionPolicy::LatestOnly) {
+                                anyhow::bail!(
+                                    "commit_in_place is not supported in RetentionPolicy::LatestOnly mode"
+                                );
+                            }
                             // TODO(erwan): this should be feature-gated behind `migration`
                             // activating `jmt/migration` more judiciously.
                             jmt.append_value_set(unwritten_changes.into_iter().map(skip_key), write_version)?
                         } else {
-                            jmt.put_value_set(unwritten_changes.into_iter().map(skip_key), write_version)?
+                            jmt.put_value_set_parallel(unwritten_changes.into_iter().map(skip_key), write_version)?
                         };
 
                         /* JMT nodes and values */
                         let mut cached_nodes = Vec::new();
-                        for (node_key, node) in batch.node_batch.nodes() {
-                            let db_node_key_bytes= DbNodeKey::encode_from_node_key(node_key)?;
-                            let value_bytes = borsh::to_vec(node)?;
-                            tracing::trace!(?db_node_key_bytes, value_bytes = ?hex::encode(&value_bytes));
-                            write_batch.put_cf(cf_jmt, db_node_key_bytes, value_bytes);
-                            if !perform_migration && JmtNodeCache::should_cache(node_key) {
-                                cached_nodes.push((
-                                    self.substore_snapshot.config.prefix.clone(),
-                                    node_key.clone(),
-                                    node.clone(),
-                                ));
+                        if matches!(retention, RetentionPolicy::LatestOnly) {
+                            let mut written_paths =
+                                std::collections::HashSet::with_capacity(batch.node_batch.nodes().len());
+                            for (node_key, node) in batch.node_batch.nodes() {
+                                let path_key = NodeKey::encode_unversioned_path(node_key.nibble_path());
+                                let value_bytes = node.encode_compact();
+                                write_batch.put_cf(cf_jmt, &path_key, value_bytes);
+                                written_paths.insert(path_key);
+                                if JmtNodeCache::should_cache(node_key) {
+                                    cached_nodes.push((
+                                        self.substore_snapshot.config.prefix.clone(),
+                                        node_key.clone(),
+                                        node.clone(),
+                                    ));
+                                }
                             }
-                        }
+                            for stale_node in &batch.stale_node_index_batch {
+                                let path_key =
+                                    NodeKey::encode_unversioned_path(stale_node.node_key.nibble_path());
+                                if !written_paths.contains(&path_key) {
+                                    write_batch.delete_cf(cf_jmt, path_key);
+                                }
+                            }
+                            for ((_version, key_hash), some_value) in batch.node_batch.values() {
+                                match some_value {
+                                    Some(_) => {
+                                        let value_bytes = borsh::to_vec(some_value)?;
+                                        write_batch.put_cf(cf_jmt_values, key_hash.0, value_bytes);
+                                    }
+                                    None => {
+                                        write_batch.delete_cf(cf_jmt_values, key_hash.0);
+                                    }
+                                }
+                            }
+                            let cf_config = self
+                                .substore_snapshot
+                                .db
+                                .cf_handle("config")
+                                .expect("config column family must exist");
+                            write_batch.put_cf(
+                                cf_config,
+                                latest_version_config_key(&self.substore_snapshot.config.prefix),
+                                write_version.to_be_bytes(),
+                            );
+                        } else {
+                            for (node_key, node) in batch.node_batch.nodes() {
+                                let db_node_key_bytes = DbNodeKey::encode_from_node_key(node_key)?;
+                                let value_bytes = node.encode_compact();
+                                tracing::trace!(?db_node_key_bytes, value_bytes = ?hex::encode(&value_bytes));
+                                write_batch.put_cf(cf_jmt, db_node_key_bytes, value_bytes);
+                                if !perform_migration && JmtNodeCache::should_cache(node_key) {
+                                    cached_nodes.push((
+                                        self.substore_snapshot.config.prefix.clone(),
+                                        node_key.clone(),
+                                        node.clone(),
+                                    ));
+                                }
+                            }
 
-
-                        for ((version, key_hash), some_value) in batch.node_batch.values() {
-                            let key_bytes = VersionedKeyHash::encode_from_keyhash(key_hash, version);
-                            let value_bytes = borsh::to_vec(some_value)?;
-                            tracing::trace!(?key_bytes, value_bytes = ?hex::encode(&value_bytes));
-                            write_batch.put_cf(cf_jmt_values, key_bytes, value_bytes);
+                            for ((version, key_hash), some_value) in batch.node_batch.values() {
+                                let key_bytes = VersionedKeyHash::encode_from_keyhash(key_hash, version);
+                                let value_bytes = borsh::to_vec(some_value)?;
+                                tracing::trace!(?key_bytes, value_bytes = ?hex::encode(&value_bytes));
+                                write_batch.put_cf(cf_jmt_values, key_bytes, value_bytes);
+                            }
                         }
 
                         tracing::trace!(?root_hash, "accumulated node changes in the write batch");

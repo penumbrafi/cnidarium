@@ -903,3 +903,208 @@ async fn node_cache_serves_top_levels_and_bounds_memory() -> anyhow::Result<()> 
 
     Ok(())
 }
+
+#[tokio::test]
+async fn latest_only_layout_mismatch_fails_closed() -> anyhow::Result<()> {
+    // 1. Fresh LatestOnly DB cannot be opened in Archive or KeepVersions mode.
+    let lo_dir = tempfile::tempdir()?;
+    {
+        let s = Storage::load_with_retention(
+            lo_dir.path().to_owned(),
+            vec![],
+            RetentionPolicy::LatestOnly,
+        )
+        .await?;
+        let mut d = StateDelta::new(s.latest_snapshot());
+        d.put_raw("a".to_string(), b"1".to_vec());
+        s.commit(d).await?;
+        s.release().await;
+    }
+    assert!(Storage::load(lo_dir.path().to_owned(), vec![]).await.is_err());
+    assert!(Storage::load_with_retention(
+        lo_dir.path().to_owned(),
+        vec![],
+        RetentionPolicy::KeepVersions(5),
+    )
+    .await
+    .is_err());
+
+    // 2. Populated versioned DB cannot be opened in LatestOnly mode.
+    let ver_dir = tempfile::tempdir()?;
+    {
+        let s = Storage::load(ver_dir.path().to_owned(), vec![]).await?;
+        let mut d = StateDelta::new(s.latest_snapshot());
+        d.put_raw("a".to_string(), b"1".to_vec());
+        s.commit(d).await?;
+        s.release().await;
+    }
+    assert!(Storage::load_with_retention(
+        ver_dir.path().to_owned(),
+        vec![],
+        RetentionPolicy::LatestOnly,
+    )
+    .await
+    .is_err());
+
+    Ok(())
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn latest_only_in_place_differential_fuzzer(
+        blocks in proptest::collection::vec(
+            (
+                proptest::collection::vec(arb_fuzz_op(), 0..=10),
+                proptest::prelude::any::<bool>(),
+                proptest::prelude::prop_oneof![
+                    5 => proptest::prelude::Just(false),
+                    1 => proptest::prelude::Just(true),
+                ],
+            ),
+            12..=28,
+        )
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        rt.block_on(async move {
+            let prefixes = vec!["ibc".to_string()];
+            let archive_dir = tempfile::tempdir().expect("archive tempdir");
+            let lo_dir = tempfile::tempdir().expect("latest-only tempdir");
+
+            let archive = Storage::load_with_retention(
+                archive_dir.path().to_owned(),
+                prefixes.clone(),
+                RetentionPolicy::Archive,
+            )
+            .await
+            .expect("load archive");
+            let mut latest_only = Storage::load_with_retention(
+                lo_dir.path().to_owned(),
+                prefixes.clone(),
+                RetentionPolicy::LatestOnly,
+            )
+            .await
+            .expect("load latest-only");
+
+            let mut pinned_snaps: Vec<(Snapshot, RootHash, Vec<(String, Option<Vec<u8>>)>)> =
+                Vec::new();
+
+            for (height, (ops, pin_snapshot, do_reopen)) in blocks.iter().enumerate() {
+                if *do_reopen {
+                    for (snap, expected_root, expected_vals) in pinned_snaps.drain(..) {
+                        assert_eq!(
+                            snap.root_hash().await.expect("pinned root hash"),
+                            expected_root
+                        );
+                        for (k, expected_v) in expected_vals {
+                            assert_eq!(snap.get_raw(&k).await.expect("pinned read"), expected_v);
+                        }
+                    }
+                    latest_only.release().await;
+                    latest_only = Storage::load_with_retention(
+                        lo_dir.path().to_owned(),
+                        prefixes.clone(),
+                        RetentionPolicy::LatestOnly,
+                    )
+                    .await
+                    .expect("reopen latest-only");
+                }
+
+                let mut d_a = StateDelta::new(archive.latest_snapshot());
+                let mut d_l = StateDelta::new(latest_only.latest_snapshot());
+                for op in ops {
+                    apply_fuzz_op(&mut d_a, op);
+                    apply_fuzz_op(&mut d_l, op);
+                }
+
+                let r_a = archive.commit(d_a).await.expect("commit archive");
+                let r_l = latest_only.commit(d_l).await.expect("commit latest-only");
+                assert_eq!(r_l, r_a, "LatestOnly root mismatch at height {height}");
+                assert_eq!(latest_only.latest_version(), archive.latest_version());
+
+                let s_a = archive.latest_snapshot();
+                let s_l = latest_only.latest_snapshot();
+                let mut snap_vals = Vec::new();
+                for k in 0u8..12 {
+                    let key = format!("k/{k:02}");
+                    let va = s_a.get_raw(&key).await.expect("archive utf8");
+                    let vl = s_l.get_raw(&key).await.expect("latest-only utf8");
+                    assert_eq!(vl, va, "utf8 mismatch for {key} at height {height}");
+                    if *pin_snapshot && k < 4 {
+                        snap_vals.push((key, vl));
+                    }
+                }
+                for k in 0u8..6 {
+                    let key = vec![0xfe, 0x00, k];
+                    assert_eq!(
+                        s_l.get_raw_bytes(&key).await.expect("lo bytes"),
+                        s_a.get_raw_bytes(&key).await.expect("ar bytes")
+                    );
+                }
+                for k in 0u8..6 {
+                    let key = format!("ibc/{k:02}");
+                    assert_eq!(
+                        s_l.get_raw(&key).await.expect("lo ibc"),
+                        s_a.get_raw(&key).await.expect("ar ibc")
+                    );
+                }
+                for k in 0u8..8 {
+                    let key = format!("nv/{k:02}");
+                    assert_eq!(
+                        s_l.nonverifiable_get_raw(key.as_bytes()).await.expect("lo nv"),
+                        s_a.nonverifiable_get_raw(key.as_bytes()).await.expect("ar nv")
+                    );
+                }
+                if *pin_snapshot {
+                    pinned_snaps.push((s_l, r_l, snap_vals));
+                }
+            }
+
+            // Verify pinned snapshots survived in-place overwrites via RocksDB MVCC.
+            for (snap, expected_root, expected_vals) in pinned_snaps.drain(..) {
+                assert_eq!(snap.root_hash().await.expect("pinned root"), expected_root);
+                for (k, expected_v) in expected_vals {
+                    assert_eq!(snap.get_raw(&k).await.expect("pinned read"), expected_v);
+                }
+            }
+
+            // Verify ZERO *-jmt-stale CFs and strictly O(live) key counts.
+            let lo_db = latest_only.db();
+            let live_keys = count_cf_entries(&lo_db, "substore--jmt-keys");
+            let lo_vals = count_cf_entries(&lo_db, "substore--jmt-values");
+            let lo_nodes = count_cf_entries(&lo_db, "substore--jmt");
+            assert_eq!(
+                lo_vals, live_keys,
+                "LatestOnly jmt-values ({lo_vals}) must equal live keys ({live_keys})"
+            );
+            assert!(
+                lo_nodes <= live_keys * 2 + 16,
+                "LatestOnly jmt nodes ({lo_nodes}) exceeded O(live={live_keys}) bound"
+            );
+            drop(lo_db);
+
+            let final_s = latest_only.latest_snapshot();
+            if final_s.root_hash().await.expect("final root") != RootHash([0u8; 32]) {
+                let (_v, proof) = final_s
+                    .get_with_proof(b"k/00".to_vec())
+                    .await
+                    .expect("lo proof");
+                assert!(!proof.proofs.is_empty());
+            }
+            drop(final_s);
+
+            latest_only.release().await;
+            archive.release().await;
+
+            let cfs = DB::list_cf(&Options::default(), lo_dir.path()).expect("list cfs");
+            assert!(
+                !cfs.iter().any(|c| c.ends_with("-jmt-stale")),
+                "LatestOnly must not create *-jmt-stale CFs: {cfs:?}"
+            );
+        });
+    }
+}

@@ -168,10 +168,10 @@ impl TreeWriter for PruningTreeStore {
 
         let mut batch = rocksdb::WriteBatch::default();
 
-        // Write nodes
+        // Write nodes using compact binary encoding (backward-compatible tag byte).
         for (node_key, node) in node_batch.nodes() {
             let key_bytes = DbNodeKey::encode_from_node_key(node_key)?;
-            let value_bytes = borsh::to_vec(node)?;
+            let value_bytes = node.encode_compact();
             batch.put_cf(cf_jmt, key_bytes, value_bytes);
         }
 
@@ -194,7 +194,7 @@ impl TreeReader for PruningTreeStore {
 
         match self.db.get_pinned_cf(cf_jmt, &key_bytes)? {
             Some(bytes) => {
-                let node: Node = borsh::from_slice(&bytes)?;
+                let node: Node = Node::decode_compat(&bytes)?;
                 Ok(Some(node))
             }
             None => Ok(None),
@@ -299,6 +299,8 @@ pub fn prune_substore(
         config: Arc::clone(&config),
         rocksdb_snapshot: old_snapshot,
         version,
+        committed_version: version,
+        in_place: false,
         db: old_db.clone(),
         node_cache: None,
     };
@@ -400,7 +402,7 @@ pub fn prune_substore(
 
                 if chunk.len() == chunk_size {
                     let value_set: Vec<_> = chunk.drain(..).collect();
-                    let (_root, batch) = new_tree.put_value_set(value_set, version)?;
+                    let (_root, batch) = new_tree.put_value_set_parallel(value_set, version)?;
                     tree_store.write_node_batch(&batch.node_batch)?;
                     tracing::info!(
                         keys_processed,
@@ -410,7 +412,7 @@ pub fn prune_substore(
             }
 
             if !chunk.is_empty() {
-                let (_root, batch) = new_tree.put_value_set(chunk, version)?;
+                let (_root, batch) = new_tree.put_value_set_parallel(chunk, version)?;
                 tree_store.write_node_batch(&batch.node_batch)?;
                 tracing::info!(
                     keys_processed,

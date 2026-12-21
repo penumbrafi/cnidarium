@@ -13,7 +13,10 @@ use crate::{
     store::{
         multistore::{self, MultistoreConfig},
         node_cache::JmtNodeCache,
-        substore::{SubstoreConfig, SubstoreSnapshot, SubstoreStorage},
+        substore::{
+            SubstoreConfig, SubstoreSnapshot, SubstoreStorage, STORAGE_LAYOUT_KEY,
+            STORAGE_LAYOUT_LATEST_ONLY,
+        },
     },
 };
 use crate::{snapshot_cache::SnapshotCache, StagedWriteBatch, StateDelta};
@@ -43,6 +46,12 @@ pub enum RetentionPolicy {
     /// prune older stale JMT nodes and superseded value rows online during
     /// commit. Non-verifiable data (e.g. `compactblock/*`) is never pruned.
     KeepVersions(u64),
+    /// NOMT-style unversioned in-place JMT storage: `cf_jmt` is keyed by
+    /// `nibble_path` only and `cf_jmt_values` by `KeyHash` only (overwriting
+    /// in place on every commit with zero stale index, zero versioned node
+    /// bloat, and zero range tombstones). Produces bit-identical `RootHash`
+    /// and ICS-23 proofs. Non-verifiable data (`compactblock/*`) is never pruned.
+    LatestOnly,
 }
 
 // A private inner element to prevent the `TreeWriter` implementation
@@ -104,6 +113,10 @@ impl Storage {
                 tracing::info!("reading prefixes from config column family");
                 for i in config_iter {
                     let (key, _) = i.expect("can read from iterator");
+                    // Reserved metadata keys (layout marker, in-place versions) start with NUL.
+                    if key.first() == Some(&0u8) {
+                        continue;
+                    }
                     prefixes.push(String::from_utf8(key.to_vec()).expect("prefix is utf8"));
                 }
 
@@ -199,21 +212,60 @@ impl Storage {
                     let db = DB::open_cf_descriptors(&db_opts, path, descriptors)?;
                     let shared_db = Arc::new(db);
                     let node_cache = Arc::new(JmtNodeCache::default());
+                    let in_place = matches!(retention, RetentionPolicy::LatestOnly);
+
+                    // Fail-closed layout guard between versioned and in-place DBs.
+                    {
+                        let cf_config = shared_db
+                            .cf_handle("config")
+                            .expect("config column family must exist");
+                        let existing_layout = shared_db.get_cf(cf_config, STORAGE_LAYOUT_KEY)?;
+                        let is_latest_only_db =
+                            existing_layout.as_deref() == Some(STORAGE_LAYOUT_LATEST_ONLY);
+                        if is_latest_only_db && !in_place {
+                            bail!(
+                                "database was initialized with RetentionPolicy::LatestOnly \
+                                 (in-place layout) and cannot be opened in versioned mode"
+                            );
+                        }
+                        if !is_latest_only_db && in_place {
+                            let cf_jmt = main_store.cf_jmt(&shared_db);
+                            let mut iter = shared_db.raw_iterator_cf(cf_jmt);
+                            iter.seek_to_first();
+                            if iter.valid() {
+                                bail!(
+                                    "database uses versioned JMT layout and cannot be opened in \
+                                     RetentionPolicy::LatestOnly mode directly"
+                                );
+                            }
+                            shared_db.put_cf(
+                                cf_config,
+                                STORAGE_LAYOUT_KEY,
+                                STORAGE_LAYOUT_LATEST_ONLY,
+                            )?;
+                        }
+                    }
 
                     // Initialize the substore cache with the latest version of each substore.
                     // Note: for compatibility reasons with Tendermint/CometBFT, we set the "pre-genesis"
                     // jmt version to be u64::MAX, corresponding to -1 mod 2^64.
-                    let jmt_version = main_store
-                        .latest_version_from_db(&shared_db)?
-                        .unwrap_or(u64::MAX);
+                    let jmt_version = if in_place {
+                        main_store.latest_version_in_place_from_db(&shared_db)?
+                    } else {
+                        main_store.latest_version_from_db(&shared_db)?
+                    }
+                    .unwrap_or(u64::MAX);
 
                     let mut multistore_cache =
                         multistore::MultistoreCache::from_config(multistore_config.clone());
 
                     for substore_config in substore_configs {
-                        let substore_version = substore_config
-                            .latest_version_from_db(&shared_db)?
-                            .unwrap_or(u64::MAX);
+                        let substore_version = if in_place {
+                            substore_config.latest_version_in_place_from_db(&shared_db)?
+                        } else {
+                            substore_config.latest_version_from_db(&shared_db)?
+                        }
+                        .unwrap_or(u64::MAX);
 
                         multistore_cache.set_version(substore_config.clone(), substore_version);
                         tracing::debug!(
@@ -231,6 +283,7 @@ impl Storage {
                         jmt_version,
                         multistore_cache,
                         node_cache.clone(),
+                        in_place,
                     );
 
                     // A concurrent-safe ring buffer of the latest 10 snapshots.
@@ -402,17 +455,22 @@ impl Storage {
         //  The current implementation leans on the fact that the number of
         //  substores is small, and that the synchronization overhead of a joinset
         //  would exceed its benefits. This works well for now.
+        let in_place = matches!(self.0.retention, RetentionPolicy::LatestOnly);
+        let prev_main_version = snapshot.version();
         for config in self.0.multistore_config.iter() {
             tracing::debug!(substore_prefix = ?config.prefix, "processing substore");
             // If the substore is empty, we need to fetch its initialized version from the cache.
-            let old_substore_version = config
-                .latest_version_from_snapshot(&db, &rocksdb_snapshot)?
-                .unwrap_or_else(|| {
-                    tracing::debug!("substore is empty, fetching initialized version from cache");
-                    snapshot
-                        .substore_version(config)
-                        .expect("prefix should be initialized")
-                });
+            let old_substore_version = if in_place {
+                config.latest_version_in_place_from_snapshot(&db, &rocksdb_snapshot)?
+            } else {
+                config.latest_version_from_snapshot(&db, &rocksdb_snapshot)?
+            }
+            .unwrap_or_else(|| {
+                tracing::debug!("substore is empty, fetching initialized version from cache");
+                snapshot
+                    .substore_version(config)
+                    .expect("prefix should be initialized")
+            });
 
             let Some(changeset) = changes_by_substore.remove(config) else {
                 tracing::debug!(prefix = config.prefix, "no changes for substore, skipping");
@@ -430,6 +488,8 @@ impl Storage {
                 config: config.clone(),
                 rocksdb_snapshot: rocksdb_snapshot.clone(),
                 version: new_version,
+                committed_version: old_substore_version,
+                in_place,
                 db: db.clone(),
                 node_cache: Some(self.0.node_cache.clone()),
             };
@@ -486,6 +546,8 @@ impl Storage {
             config: main_store_config.clone(),
             rocksdb_snapshot: snapshot.0.snapshot.clone(),
             version,
+            committed_version: prev_main_version,
+            in_place,
             db: self.0.db.clone(),
             node_cache: Some(self.0.node_cache.clone()),
         };
@@ -635,6 +697,7 @@ impl Storage {
         //
         // Subscribers are still not notified: the version has not changed, and
         // an in-place commit only ever runs offline, in a migration.
+        let in_place = matches!(self.0.retention, RetentionPolicy::LatestOnly);
         if perform_migration {
             tracing::debug!("refreshing snapshot cache after in-place commit");
             self.0.node_cache.clear();
@@ -643,6 +706,7 @@ impl Storage {
                 version,
                 multistore_versions,
                 self.0.node_cache.clone(),
+                in_place,
             );
             self.0.snapshots.write().reset(latest_snapshot);
             return Ok(global_root_hash);
@@ -658,6 +722,7 @@ impl Storage {
                 version,
                 multistore_versions,
                 self.0.node_cache.clone(),
+                in_place,
             );
             // Obtain a write lock to the snapshot cache, and push the latest snapshot
             // available. The lock guard is implicitly dropped immediately.

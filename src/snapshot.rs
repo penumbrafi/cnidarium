@@ -39,6 +39,8 @@ pub(crate) struct Inner {
     pub(crate) db: Arc<rocksdb::DB>,
     /// Optional shared top-of-tree JMT node cache.
     pub(crate) node_cache: Option<Arc<JmtNodeCache>>,
+    /// True when backing store uses unversioned in-place `RetentionPolicy::LatestOnly`.
+    pub(crate) in_place: bool,
 }
 
 impl Snapshot {
@@ -55,6 +57,7 @@ impl Snapshot {
             db,
             multistore_cache,
             node_cache: None,
+            in_place: false,
         }))
     }
 
@@ -64,6 +67,7 @@ impl Snapshot {
         version: jmt::Version,
         multistore_cache: multistore::MultistoreCache,
         node_cache: Arc<JmtNodeCache>,
+        in_place: bool,
     ) -> Self {
         Self(Arc::new(Inner {
             snapshot: Arc::new(RocksDbSnapshot::new(db.clone())),
@@ -71,6 +75,7 @@ impl Snapshot {
             db,
             multistore_cache,
             node_cache: Some(node_cache),
+            in_place,
         }))
     }
 
@@ -100,6 +105,8 @@ impl Snapshot {
             config: substore_config,
             rocksdb_snapshot: rocksdb_snapshot.clone(),
             version: substore_version,
+            committed_version: substore_version,
+            in_place: self.0.in_place,
             db: db.clone(),
             node_cache: self.0.node_cache.clone(),
         };
@@ -122,6 +129,8 @@ impl Snapshot {
                 config: main_store_config,
                 rocksdb_snapshot,
                 version: main_version,
+                committed_version: main_version,
+                in_place: self.0.in_place,
                 db,
                 node_cache: self.0.node_cache.clone(),
             };
@@ -183,6 +192,8 @@ impl Snapshot {
             config,
             rocksdb_snapshot,
             version,
+            committed_version: version,
+            in_place: self.0.in_place,
             db,
             node_cache: self.0.node_cache.clone(),
         };
@@ -235,6 +246,8 @@ impl StateRead for Snapshot {
             config,
             rocksdb_snapshot,
             version,
+            committed_version: version,
+            in_place: self.0.in_place,
             db,
             node_cache: self.0.node_cache.clone(),
         };
@@ -267,6 +280,8 @@ impl StateRead for Snapshot {
             config,
             rocksdb_snapshot,
             version,
+            committed_version: version,
+            in_place: self.0.in_place,
             db,
             node_cache: self.0.node_cache.clone(),
         };
@@ -299,6 +314,8 @@ impl StateRead for Snapshot {
             config,
             rocksdb_snapshot,
             version,
+            committed_version: version,
+            in_place: self.0.in_place,
             db,
             node_cache: self.0.node_cache.clone(),
         };
@@ -340,6 +357,8 @@ impl StateRead for Snapshot {
             config,
             rocksdb_snapshot,
             version,
+            committed_version: version,
+            in_place: self.0.in_place,
             db,
             node_cache: self.0.node_cache.clone(),
         };
@@ -408,6 +427,8 @@ impl StateRead for Snapshot {
             config,
             rocksdb_snapshot,
             version,
+            committed_version: version,
+            in_place: self.0.in_place,
             db,
             node_cache: self.0.node_cache.clone(),
         };
@@ -463,6 +484,8 @@ impl StateRead for Snapshot {
             config,
             rocksdb_snapshot,
             version,
+            committed_version: version,
+            in_place: self.0.in_place,
             db,
             node_cache: self.0.node_cache.clone(),
         };
@@ -532,6 +555,8 @@ impl StateRead for Snapshot {
             config,
             rocksdb_snapshot,
             version,
+            committed_version: version,
+            in_place: self.0.in_place,
             db,
             node_cache: self.0.node_cache.clone(),
         };
