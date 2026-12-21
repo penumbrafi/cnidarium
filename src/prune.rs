@@ -127,9 +127,9 @@ pub struct PruneReport {
     pub version: jmt::Version,
     /// Total number of keys processed.
     pub keys_processed: u64,
-    /// Number of nodes before pruning.
+    /// Estimated number of JMT nodes before pruning (via RocksDB metadata property).
     pub nodes_before: u64,
-    /// Number of nodes after pruning.
+    /// Estimated number of JMT nodes after pruning (via RocksDB metadata property).
     pub nodes_after: u64,
     /// Keys whose JMT leaf commits to a *different* value than the one the read
     /// path returns at `version`.
@@ -225,17 +225,13 @@ impl TreeReader for PruningTreeStore {
     }
 }
 
-/// Counts the number of JMT nodes in a substore.
-fn count_nodes(db: &Arc<DB>, config: &SubstoreConfig) -> Result<u64> {
+/// Estimates the number of JMT nodes in a substore in O(1) using RocksDB's
+/// `rocksdb.estimate-num-keys` property instead of scanning the entire CF.
+fn estimate_nodes(db: &Arc<DB>, config: &SubstoreConfig) -> Result<u64> {
     let cf_jmt = config.cf_jmt(db);
-    let mut count = 0u64;
-    let mut iter = db.raw_iterator_cf(cf_jmt);
-    iter.seek_to_first();
-    while iter.valid() {
-        count += 1;
-        iter.next();
-    }
-    Ok(count)
+    Ok(db
+        .property_int_value_cf(cf_jmt, "rocksdb.estimate-num-keys")?
+        .unwrap_or(0))
 }
 
 /// Prunes the main store's JMT to a single version.
@@ -297,13 +293,14 @@ pub fn prune_substore(
 
     let config = Arc::new(SubstoreConfig::new(&config.prefix));
 
-    let nodes_before = count_nodes(old_db, &config)?;
+    let nodes_before = estimate_nodes(old_db, &config)?;
 
     let substore_snapshot = SubstoreSnapshot {
         config: Arc::clone(&config),
         rocksdb_snapshot: old_snapshot,
         version,
         db: old_db.clone(),
+        node_cache: None,
     };
     let substore_snapshot_arc = Arc::new(substore_snapshot);
 
@@ -455,7 +452,7 @@ pub fn prune_substore(
         );
     }
 
-    let nodes_after = count_nodes(new_db, &config)?;
+    let nodes_after = estimate_nodes(new_db, &config)?;
 
     Ok(PruneReport {
         root: original_root_hash,

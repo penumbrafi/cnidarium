@@ -10,6 +10,7 @@ use tracing::Span;
 #[cfg(feature = "metrics")]
 use crate::metrics;
 use crate::store::multistore::{self, MultistoreCache};
+use crate::store::node_cache::JmtNodeCache;
 use crate::{store, StateRead};
 
 mod rocks_wrapper;
@@ -36,10 +37,13 @@ pub(crate) struct Inner {
     pub(crate) version: jmt::Version,
     // Used to retrieve column family handles.
     pub(crate) db: Arc<rocksdb::DB>,
+    /// Optional shared top-of-tree JMT node cache.
+    pub(crate) node_cache: Option<Arc<JmtNodeCache>>,
 }
 
 impl Snapshot {
     /// Creates a new `Snapshot` with the given version and substore configs.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         db: Arc<rocksdb::DB>,
         version: jmt::Version,
@@ -50,6 +54,23 @@ impl Snapshot {
             version,
             db,
             multistore_cache,
+            node_cache: None,
+        }))
+    }
+
+    /// Creates a new `Snapshot` sharing the storage's bounded top-of-tree JMT node cache.
+    pub(crate) fn new_with_node_cache(
+        db: Arc<rocksdb::DB>,
+        version: jmt::Version,
+        multistore_cache: multistore::MultistoreCache,
+        node_cache: Arc<JmtNodeCache>,
+    ) -> Self {
+        Self(Arc::new(Inner {
+            snapshot: Arc::new(RocksDbSnapshot::new(db.clone())),
+            version,
+            db,
+            multistore_cache,
+            node_cache: Some(node_cache),
         }))
     }
 
@@ -80,6 +101,7 @@ impl Snapshot {
             rocksdb_snapshot: rocksdb_snapshot.clone(),
             version: substore_version,
             db: db.clone(),
+            node_cache: self.0.node_cache.clone(),
         };
 
         let (substore_value, substore_commitment_proof) = tokio::task::spawn_blocking({
@@ -101,6 +123,7 @@ impl Snapshot {
                 rocksdb_snapshot,
                 version: main_version,
                 db,
+                node_cache: self.0.node_cache.clone(),
             };
 
             let (_, main_commitment_proof) = tokio::task::spawn_blocking({
@@ -161,6 +184,7 @@ impl Snapshot {
             rocksdb_snapshot,
             version,
             db,
+            node_cache: self.0.node_cache.clone(),
         };
 
         tracing::debug!(
@@ -212,6 +236,7 @@ impl StateRead for Snapshot {
             rocksdb_snapshot,
             version,
             db,
+            node_cache: self.0.node_cache.clone(),
         };
         let key_hash = jmt::KeyHash::with::<sha2::Sha256>(key);
 
@@ -243,6 +268,7 @@ impl StateRead for Snapshot {
             rocksdb_snapshot,
             version,
             db,
+            node_cache: self.0.node_cache.clone(),
         };
         let key_hash = jmt::KeyHash::with::<sha2::Sha256>(key);
 
@@ -274,6 +300,7 @@ impl StateRead for Snapshot {
             rocksdb_snapshot,
             version,
             db,
+            node_cache: self.0.node_cache.clone(),
         };
         let key: Vec<u8> = key.to_vec();
 
@@ -314,6 +341,7 @@ impl StateRead for Snapshot {
             rocksdb_snapshot,
             version,
             db,
+            node_cache: self.0.node_cache.clone(),
         };
 
         let mut options = rocksdb::ReadOptions::default();
@@ -381,6 +409,7 @@ impl StateRead for Snapshot {
             rocksdb_snapshot,
             version,
             db,
+            node_cache: self.0.node_cache.clone(),
         };
 
         let mut options = rocksdb::ReadOptions::default();
@@ -435,6 +464,7 @@ impl StateRead for Snapshot {
             rocksdb_snapshot,
             version,
             db,
+            node_cache: self.0.node_cache.clone(),
         };
 
         let mut options = rocksdb::ReadOptions::default();
@@ -503,6 +533,7 @@ impl StateRead for Snapshot {
             rocksdb_snapshot,
             version,
             db,
+            node_cache: self.0.node_cache.clone(),
         };
 
         let (_range, (start, end)) = crate::utils::convert_bounds(range)?;

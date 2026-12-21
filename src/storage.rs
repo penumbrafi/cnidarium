@@ -2,7 +2,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{bail, ensure, Result};
 use parking_lot::RwLock;
-use rocksdb::{Options, DB};
+use rocksdb::{BlockBasedOptions, ColumnFamilyDescriptor, DBCompressionType, Options, SliceTransform, DB};
 use std::collections::HashMap;
 use tokio::sync::watch;
 use tracing::Span;
@@ -12,6 +12,7 @@ use crate::{
     snapshot::Snapshot,
     store::{
         multistore::{self, MultistoreConfig},
+        node_cache::JmtNodeCache,
         substore::{SubstoreConfig, SubstoreSnapshot, SubstoreStorage},
     },
 };
@@ -53,6 +54,7 @@ struct Inner {
     snapshots: RwLock<SnapshotCache>,
     multistore_config: MultistoreConfig,
     retention: RetentionPolicy,
+    node_cache: Arc<JmtNodeCache>,
     /// A handle to the dispatcher task.
     /// This is used by `Storage::release` to wait for the task to terminate.
     jh_dispatcher: Option<tokio::task::JoinHandle<()>>,
@@ -192,8 +194,11 @@ impl Storage {
                     }
                     owned_columns.push(cf_config_string);
 
-                    let db = DB::open_cf(&opts, path, owned_columns)?;
+                    let (db_opts, descriptors) =
+                        build_rocksdb_options_and_descriptors(&owned_columns);
+                    let db = DB::open_cf_descriptors(&db_opts, path, descriptors)?;
                     let shared_db = Arc::new(db);
+                    let node_cache = Arc::new(JmtNodeCache::default());
 
                     // Initialize the substore cache with the latest version of each substore.
                     // Note: for compatibility reasons with Tendermint/CometBFT, we set the "pre-genesis"
@@ -221,8 +226,12 @@ impl Storage {
                     multistore_cache.set_version(main_store, jmt_version);
                     tracing::debug!(?jmt_version, "initializing main store");
 
-                    let latest_snapshot =
-                        Snapshot::new(shared_db.clone(), jmt_version, multistore_cache);
+                    let latest_snapshot = Snapshot::new_with_node_cache(
+                        shared_db.clone(),
+                        jmt_version,
+                        multistore_cache,
+                        node_cache.clone(),
+                    );
 
                     // A concurrent-safe ring buffer of the latest 10 snapshots.
                     let snapshots = RwLock::new(SnapshotCache::new(latest_snapshot.clone(), 10));
@@ -270,6 +279,7 @@ impl Storage {
                         changes_rx,
                         multistore_config,
                         retention,
+                        node_cache,
                         snapshots,
                         db: shared_db,
                     })))
@@ -369,6 +379,7 @@ impl Storage {
         // We use a single write batch to commit all the substores at once. Each task will append
         // its own changes to the batch, and we will commit it at the end.
         let mut write_batch = rocksdb::WriteBatch::default();
+        let mut cached_nodes = Vec::new();
 
         //  Note(erwan): Here, we spawn a commit task for each substore.
         //  The substore keyspaces are disjoint, so conceptually it is
@@ -420,12 +431,13 @@ impl Storage {
                 rocksdb_snapshot: rocksdb_snapshot.clone(),
                 version: new_version,
                 db: db.clone(),
+                node_cache: Some(self.0.node_cache.clone()),
             };
 
             let substore_storage = SubstoreStorage { substore_snapshot };
 
             // Commit the substore and collect its root hash
-            let (root_hash, substore_batch) = substore_storage
+            let (root_hash, substore_batch, mut substore_cached_nodes) = substore_storage
                 .commit(
                     changeset,
                     write_batch,
@@ -435,6 +447,7 @@ impl Storage {
                 )
                 .await?;
             write_batch = substore_batch;
+            cached_nodes.append(&mut substore_cached_nodes);
 
             tracing::debug!(
                 ?root_hash,
@@ -474,13 +487,14 @@ impl Storage {
             rocksdb_snapshot: snapshot.0.snapshot.clone(),
             version,
             db: self.0.db.clone(),
+            node_cache: Some(self.0.node_cache.clone()),
         };
 
         let main_store_storage = SubstoreStorage {
             substore_snapshot: main_store_snapshot,
         };
 
-        let (global_root_hash, write_batch) = main_store_storage
+        let (global_root_hash, write_batch, mut main_cached_nodes) = main_store_storage
             .commit(
                 main_store_changes,
                 write_batch,
@@ -489,6 +503,7 @@ impl Storage {
                 self.0.retention,
             )
             .await?;
+        cached_nodes.append(&mut main_cached_nodes);
         tracing::debug!(
             ?global_root_hash,
             ?version,
@@ -507,6 +522,7 @@ impl Storage {
             substore_roots,
             perform_migration,
             changes,
+            cached_nodes,
         })
     }
 
@@ -533,6 +549,7 @@ impl Storage {
             substore_roots,
             perform_migration,
             changes,
+            cached_nodes,
         } = batch;
 
         let db = self.0.db.clone();
@@ -620,7 +637,13 @@ impl Storage {
         // an in-place commit only ever runs offline, in a migration.
         if perform_migration {
             tracing::debug!("refreshing snapshot cache after in-place commit");
-            let latest_snapshot = Snapshot::new(db.clone(), version, multistore_versions);
+            self.0.node_cache.clear();
+            let latest_snapshot = Snapshot::new_with_node_cache(
+                db.clone(),
+                version,
+                multistore_versions,
+                self.0.node_cache.clone(),
+            );
             self.0.snapshots.write().reset(latest_snapshot);
             return Ok(global_root_hash);
         }
@@ -629,7 +652,13 @@ impl Storage {
         {
             tracing::debug!("updating snapshot cache");
 
-            let latest_snapshot = Snapshot::new(db.clone(), version, multistore_versions);
+            self.0.node_cache.insert_batch(cached_nodes);
+            let latest_snapshot = Snapshot::new_with_node_cache(
+                db.clone(),
+                version,
+                multistore_versions,
+                self.0.node_cache.clone(),
+            );
             // Obtain a write lock to the snapshot cache, and push the latest snapshot
             // available. The lock guard is implicitly dropped immediately.
             self.0
@@ -688,5 +717,85 @@ impl Inner {
             jh.abort();
             let _ = jh.await;
         }
+    }
+}
+
+/// Shared LRU block cache size across all RocksDB column families (128 MiB, lazy).
+const ROCKSDB_BLOCK_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Builds tuned RocksDB DB options and per-column-family descriptors.
+///
+/// Tuning choices (100% on-disk compatible with existing databases):
+/// - Shared 128 MiB LRU block cache with L0 filter/index pinning.
+/// - 10-bit bloom filters on point-lookup CFs (`-jmt`, `-jmt-values`, `-jmt-keys`,
+///   `-jmt-keys-by-keyhash`, `-nonverifiable`).
+/// - 32-byte fixed prefix extractor on `*-jmt-values` (matching `KeyHash || BE(version)`).
+/// - LZ4 compression for hot SSTs + Zstd for bottommost SSTs on data CFs.
+/// - Dynamic level bytes + sized write buffers + bounded background jobs so
+///   online `delete_range_cf` tombstones compact away cleanly.
+fn build_rocksdb_options_and_descriptors(
+    owned_columns: &[String],
+) -> (Options, Vec<ColumnFamilyDescriptor>) {
+    let block_cache = rocksdb::Cache::new_lru_cache(ROCKSDB_BLOCK_CACHE_BYTES);
+    let bg_jobs = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8) as i32)
+        .unwrap_or(4);
+
+    let mut db_opts = Options::default();
+    db_opts.create_if_missing(true);
+    db_opts.create_missing_column_families(true);
+    db_opts.set_max_background_jobs(bg_jobs);
+    db_opts.set_level_compaction_dynamic_level_bytes(true);
+
+    let descriptors = owned_columns
+        .iter()
+        .map(|cf_name| {
+            let is_stale = cf_name.ends_with("-jmt-stale");
+            let is_config = cf_name == "config";
+            let is_main_store = cf_name.starts_with("substore--") && !is_stale;
+            let is_values = cf_name.ends_with("-jmt-values");
+            let use_bloom = !is_stale && !is_config;
+            let use_zstd_bottom = !is_stale && !is_config;
+
+            let mut cf_opts = Options::default();
+            cf_opts.set_compression_type(DBCompressionType::Lz4);
+            if use_zstd_bottom {
+                cf_opts.set_bottommost_compression_type(DBCompressionType::Zstd);
+            }
+            cf_opts.set_level_compaction_dynamic_level_bytes(true);
+
+            let write_buf_bytes = if is_main_store {
+                32 * 1024 * 1024
+            } else if is_stale || is_config {
+                4 * 1024 * 1024
+            } else {
+                8 * 1024 * 1024
+            };
+            cf_opts.set_write_buffer_size(write_buf_bytes);
+
+            let mut block_opts = BlockBasedOptions::default();
+            block_opts.set_block_cache(&block_cache);
+            if use_bloom {
+                block_opts.set_bloom_filter(10.0, false);
+                block_opts.set_cache_index_and_filter_blocks(true);
+                block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
+            }
+            if is_values {
+                cf_opts.set_prefix_extractor(SliceTransform::create_fixed_prefix(32));
+                block_opts.set_whole_key_filtering(true);
+            }
+            cf_opts.set_block_based_table_factory(&block_opts);
+
+            ColumnFamilyDescriptor::new(cf_name.as_str(), cf_opts)
+        })
+        .collect();
+
+    (db_opts, descriptors)
+}
+
+#[cfg(test)]
+impl Storage {
+    pub(crate) fn node_cache(&self) -> &JmtNodeCache {
+        &self.0.node_cache
     }
 }

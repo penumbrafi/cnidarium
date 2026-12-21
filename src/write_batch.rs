@@ -30,6 +30,9 @@ pub struct StagedWriteBatch {
     /// A lightweight copy of the changeset, this is useful to provide
     /// a stream of changes to subscribers.
     pub(crate) changes: Arc<Cache>,
+    /// Top-of-tree JMT nodes produced by this batch, inserted into
+    /// `Storage`'s `JmtNodeCache` only after `db.write(write_batch)` succeeds.
+    pub(crate) cached_nodes: Vec<(String, jmt::storage::NodeKey, jmt::storage::Node)>,
 }
 
 impl StagedWriteBatch {

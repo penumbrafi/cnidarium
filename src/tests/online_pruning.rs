@@ -799,3 +799,107 @@ async fn online_pruning_interop_with_offline_prune_and_substores() -> anyhow::Re
 
     Ok(())
 }
+
+#[tokio::test]
+async fn tuned_rocksdb_opens_legacy_default_db() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Create a minimal DB using bare Options::default() (simulating a pre-tuning node DB).
+    {
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        let cfs = vec![
+            "config",
+            "substore--jmt",
+            "substore--jmt-keys",
+            "substore--jmt-values",
+            "substore--jmt-keys-by-keyhash",
+            "substore--nonverifiable",
+        ];
+        let db = DB::open_cf(&opts, dir.path(), cfs)?;
+        let cf_cfg = db.cf_handle("config").expect("config cf");
+        db.put_cf(cf_cfg, b"ibc-data", b"")?;
+        drop(db);
+    }
+
+    // Reopen through Storage with tuned descriptors, commit 20 blocks, verify reopen.
+    let expected_root = {
+        let s = Storage::load_with_retention(
+            dir.path().to_owned(),
+            vec!["ibc-data".to_string()],
+            RetentionPolicy::KeepVersions(5),
+        )
+        .await?;
+        let mut root = RootHash([0u8; 32]);
+        for step in 0u64..20 {
+            let mut d = StateDelta::new(s.latest_snapshot());
+            d.put_raw(format!("leg/{}", step % 4), format!("v-{step}").into_bytes());
+            root = s.commit(d).await?;
+        }
+        s.release().await;
+        root
+    };
+
+    let s = Storage::load_with_retention(
+        dir.path().to_owned(),
+        vec!["ibc-data".to_string()],
+        RetentionPolicy::Archive,
+    )
+    .await?;
+    assert_eq!(s.latest_version(), 19);
+    assert_eq!(s.latest_snapshot().root_hash().await?, expected_root);
+    assert_eq!(
+        s.latest_snapshot().get_raw("leg/3").await?,
+        Some(b"v-19".to_vec())
+    );
+    s.release().await;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_cache_serves_top_levels_and_bounds_memory() -> anyhow::Result<()> {
+    let storage = TempStorage::new_with_retention(RetentionPolicy::KeepVersions(5)).await?;
+    for step in 0u64..30 {
+        let mut d = StateDelta::new(storage.latest_snapshot());
+        for i in 0..8 {
+            d.put_raw(format!("nc/{i}"), format!("v-{step}-{i}").into_bytes());
+        }
+        storage.commit(d).await?;
+    }
+
+    let snap = storage.latest_snapshot();
+    for i in 0..8 {
+        assert_eq!(
+            snap.get_raw(&format!("nc/{i}")).await?,
+            Some(format!("v-29-{i}").into_bytes())
+        );
+    }
+    let _ = snap.root_hash().await?;
+    assert!(
+        storage.node_cache().hits() > 0,
+        "expected top-of-tree JMT node cache hits > 0"
+    );
+    assert!(
+        storage.node_cache().len() <= crate::store::node_cache::DEFAULT_MAX_CACHED_NODES,
+        "node cache exceeded bound"
+    );
+
+    #[cfg(feature = "migration")]
+    {
+        let mut d = StateDelta::new(storage.latest_snapshot());
+        d.put_raw("nc/0".to_string(), b"migrated".to_vec());
+        storage.commit_in_place(d).await?;
+        assert_eq!(
+            storage.node_cache().len(),
+            0,
+            "commit_in_place must clear top-of-tree node cache"
+        );
+        assert_eq!(
+            storage.latest_snapshot().get_raw("nc/0").await?,
+            Some(b"migrated".to_vec())
+        );
+    }
+
+    Ok(())
+}

@@ -12,7 +12,7 @@ use jmt::{
 use rocksdb::{ColumnFamily, IteratorMode, ReadOptions};
 use tracing::Span;
 
-use crate::{snapshot::RocksDbSnapshot, Cache, RetentionPolicy};
+use crate::{snapshot::RocksDbSnapshot, store::node_cache::JmtNodeCache, Cache, RetentionPolicy};
 
 use jmt::storage::TreeWriter;
 
@@ -193,6 +193,7 @@ pub struct SubstoreSnapshot {
     pub(crate) rocksdb_snapshot: Arc<RocksDbSnapshot>,
     pub(crate) version: jmt::Version,
     pub(crate) db: Arc<rocksdb::DB>,
+    pub(crate) node_cache: Option<Arc<JmtNodeCache>>,
 }
 
 impl SubstoreSnapshot {
@@ -302,6 +303,12 @@ impl TreeReader for SubstoreSnapshot {
 
     /// Gets node given a node key. Returns `None` if the node does not exist.
     fn get_node_option(&self, node_key: &NodeKey) -> Result<Option<Node>> {
+        if let Some(cache) = &self.node_cache {
+            if let Some(node) = cache.get(&self.config.prefix, node_key) {
+                return Ok(Some(node));
+            }
+        }
+
         let db_node_key = DbNodeKey::from(node_key.clone());
         tracing::trace!(?node_key);
 
@@ -311,6 +318,10 @@ impl TreeReader for SubstoreSnapshot {
             .get_cf(cf_jmt, db_node_key.encode()?)?
             .map(|db_slice| Node::try_from_slice(&db_slice))
             .transpose()?;
+
+        if let (Some(cache), Some(node)) = (&self.node_cache, &value) {
+            cache.insert(&self.config.prefix, node_key.clone(), node.clone());
+        }
 
         tracing::trace!(?node_key, ?value);
         Ok(value)
@@ -361,7 +372,7 @@ impl SubstoreStorage {
         write_version: jmt::Version,
         perform_migration: bool,
         retention: RetentionPolicy,
-    ) -> Result<(RootHash, rocksdb::WriteBatch)> {
+    ) -> Result<(RootHash, rocksdb::WriteBatch, Vec<(String, NodeKey, Node)>)> {
         let span = Span::current();
 
         tokio::task
@@ -409,11 +420,19 @@ impl SubstoreStorage {
                         };
 
                         /* JMT nodes and values */
+                        let mut cached_nodes = Vec::new();
                         for (node_key, node) in batch.node_batch.nodes() {
                             let db_node_key_bytes= DbNodeKey::encode_from_node_key(node_key)?;
                             let value_bytes = borsh::to_vec(node)?;
                             tracing::trace!(?db_node_key_bytes, value_bytes = ?hex::encode(&value_bytes));
                             write_batch.put_cf(cf_jmt, db_node_key_bytes, value_bytes);
+                            if !perform_migration && JmtNodeCache::should_cache(node_key) {
+                                cached_nodes.push((
+                                    self.substore_snapshot.config.prefix.clone(),
+                                    node_key.clone(),
+                                    node.clone(),
+                                ));
+                            }
                         }
 
 
@@ -582,7 +601,7 @@ impl SubstoreStorage {
                             }
                         }
 
-                        Ok((root_hash, write_batch))
+                        Ok((root_hash, write_batch, cached_nodes))
                     })
                 })
                 .await?
