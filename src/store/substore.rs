@@ -149,9 +149,17 @@ impl SubstoreConfig {
         &self,
         db_handle: &Arc<rocksdb::DB>,
     ) -> Result<Option<jmt::Version>> {
-        Ok(self
-            .get_rightmost_leaf_from_db(db_handle)?
-            .map(|(node_key, _)| node_key.version()))
+        let cf_jmt = self.cf_jmt(db_handle);
+        let mut iter = db_handle.raw_iterator_cf(cf_jmt);
+        iter.seek_to_last();
+        if iter.valid() {
+            let key = iter.key().expect("all DB entries should have a key");
+            let node_key = DbNodeKey::decode(key)?.into_inner();
+            iter.status()?;
+            return Ok(Some(node_key.version()));
+        }
+        iter.status()?;
+        Ok(None)
     }
 
     pub fn latest_version_from_snapshot(
@@ -159,55 +167,13 @@ impl SubstoreConfig {
         db_handle: &Arc<rocksdb::DB>,
         snapshot: &RocksDbSnapshot,
     ) -> Result<Option<jmt::Version>> {
-        Ok(self
-            .get_rightmost_leaf_from_snapshot(db_handle, snapshot)?
-            .map(|(node_key, _)| node_key.version()))
-    }
-
-    // TODO(erwan): having two different implementations of this is a bit weird and should
-    // be refactored, or remodeled. The DB version is only used during initialization, before
-    // a `Snapshot` is available.
-    fn get_rightmost_leaf_from_db(
-        &self,
-        db_handle: &Arc<rocksdb::DB>,
-    ) -> Result<Option<(NodeKey, LeafNode)>> {
-        let cf_jmt = self.cf_jmt(db_handle);
-        let mut iter = db_handle.raw_iterator_cf(cf_jmt);
-        iter.seek_to_last();
-
-        if iter.valid() {
-            let node_key =
-                DbNodeKey::decode(iter.key().expect("all DB entries should have a key"))?
-                    .into_inner();
-            let node =
-                Node::try_from_slice(iter.value().expect("all DB entries should have a value"))?;
-
-            if let Node::Leaf(leaf_node) = node {
-                return Ok(Some((node_key, leaf_node)));
-            }
-        } else {
-            // There are no keys in the database
-        }
-
-        Ok(None)
-    }
-
-    fn get_rightmost_leaf_from_snapshot(
-        &self,
-        db_handle: &Arc<rocksdb::DB>,
-        snapshot: &RocksDbSnapshot,
-    ) -> Result<Option<(NodeKey, LeafNode)>> {
         let cf_jmt = self.cf_jmt(db_handle);
         let mut iter = snapshot.iterator_cf(cf_jmt, IteratorMode::End);
-        let Some((raw_key, raw_value)) = iter.next().transpose()? else {
+        let Some((raw_key, _raw_value)) = iter.next().transpose()? else {
             return Ok(None);
         };
-
         let node_key = DbNodeKey::decode(&raw_key)?.into_inner();
-        let Node::Leaf(leaf) = Node::try_from_slice(&raw_value)? else {
-            return Ok(None);
-        };
-        Ok(Some((node_key, leaf)))
+        Ok(Some(node_key.version()))
     }
 }
 
@@ -474,7 +440,20 @@ impl SubstoreStorage {
                             };
                         }
 
-                        if !perform_migration && write_version != u64::MAX {
+                        if perform_migration && write_version != u64::MAX {
+                            // Invalidate any stale-index records previously written at
+                            // `write_version` so an earlier delete marker at this version
+                            // cannot wipe a value re-inserted in place by a migration.
+                            if let Some(cf_jmt_stale) = self
+                                .substore_snapshot
+                                .config
+                                .cf_jmt_stale_opt(&self.substore_snapshot.db)
+                            {
+                                let lower = write_version.to_be_bytes();
+                                let upper = write_version.saturating_add(1).to_be_bytes();
+                                write_batch.delete_range_cf(cf_jmt_stale, lower, upper);
+                            }
+                        } else if !perform_migration && write_version != u64::MAX {
                             if let RetentionPolicy::KeepVersions(keep_versions) = retention {
                                 let cf_jmt_stale = self
                                     .substore_snapshot
@@ -536,6 +515,11 @@ impl SubstoreStorage {
                                         .try_into()
                                         .expect("slice length checked to be >= 9");
                                     let entry_version = u64::from_be_bytes(version_bytes);
+                                    if entry_version == u64::MAX {
+                                        write_batch.delete_cf(cf_jmt_stale, &raw_key);
+                                        pruned += 1;
+                                        continue;
+                                    }
                                     if entry_version > cutoff {
                                         break;
                                     }

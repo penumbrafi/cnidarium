@@ -430,3 +430,372 @@ async fn online_pruning_upgrades_legacy_archive_without_stall() -> anyhow::Resul
 
     Ok(())
 }
+
+#[derive(Clone, Debug)]
+enum FuzzOp {
+    PutUtf8(u8, u64),
+    DeleteUtf8(u8),
+    PutBytes(u8, u64),
+    DeleteBytes(u8),
+    PutSubstore(u8, u64),
+    DeleteSubstore(u8),
+    PutNonVerif(u8, u64),
+    DeleteNonVerif(u8),
+}
+
+#[derive(Clone, Debug)]
+struct FuzzBlock {
+    ops: Vec<FuzzOp>,
+    pin_snapshot: bool,
+    reopen_policy: Option<Option<u64>>,
+}
+
+fn apply_fuzz_op(delta: &mut StateDelta<Snapshot>, op: &FuzzOp) {
+    match op {
+        FuzzOp::PutUtf8(k, v) => {
+            delta.put_raw(format!("k/{k:02}"), format!("u-{v}").into_bytes());
+        }
+        FuzzOp::DeleteUtf8(k) => {
+            delta.delete(format!("k/{k:02}"));
+        }
+        FuzzOp::PutBytes(k, v) => {
+            delta.put_raw_bytes(vec![0xfe, 0x00, *k], v.to_be_bytes().to_vec());
+        }
+        FuzzOp::DeleteBytes(k) => {
+            delta.delete_bytes(vec![0xfe, 0x00, *k]);
+        }
+        FuzzOp::PutSubstore(k, v) => {
+            delta.put_raw(format!("ibc/{k:02}"), format!("s-{v}").into_bytes());
+        }
+        FuzzOp::DeleteSubstore(k) => {
+            delta.delete(format!("ibc/{k:02}"));
+        }
+        FuzzOp::PutNonVerif(k, v) => {
+            delta.nonverifiable_put_raw(
+                format!("nv/{k:02}").into_bytes(),
+                format!("n-{v}").into_bytes(),
+            );
+        }
+        FuzzOp::DeleteNonVerif(k) => {
+            delta.nonverifiable_delete(format!("nv/{k:02}").into_bytes());
+        }
+    }
+}
+
+fn arb_fuzz_op() -> impl proptest::strategy::Strategy<Value = FuzzOp> {
+    use proptest::prelude::*;
+    prop_oneof![
+        (0u8..12, any::<u64>()).prop_map(|(k, v)| FuzzOp::PutUtf8(k, v)),
+        (0u8..12).prop_map(FuzzOp::DeleteUtf8),
+        (0u8..6, any::<u64>()).prop_map(|(k, v)| FuzzOp::PutBytes(k, v)),
+        (0u8..6).prop_map(FuzzOp::DeleteBytes),
+        (0u8..6, any::<u64>()).prop_map(|(k, v)| FuzzOp::PutSubstore(k, v)),
+        (0u8..6).prop_map(FuzzOp::DeleteSubstore),
+        (0u8..8, any::<u64>()).prop_map(|(k, v)| FuzzOp::PutNonVerif(k, v)),
+        (0u8..8).prop_map(FuzzOp::DeleteNonVerif),
+    ]
+}
+
+fn arb_fuzz_block() -> impl proptest::strategy::Strategy<Value = FuzzBlock> {
+    use proptest::prelude::*;
+    (
+        prop::collection::vec(arb_fuzz_op(), 0..=10),
+        any::<bool>(),
+        prop_oneof![
+            8 => Just(None),
+            1 => Just(Some(None)),
+            1 => (0u64..=6).prop_map(|k| Some(Some(k))),
+        ],
+    )
+        .prop_map(|(ops, pin_snapshot, reopen_policy)| FuzzBlock {
+            ops,
+            pin_snapshot,
+            reopen_policy,
+        })
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn fuzz_online_pruning_differential_oracle(
+        initial_keep in 0u64..=6,
+        blocks in proptest::collection::vec(arb_fuzz_block(), 15..=35),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        rt.block_on(async move {
+            let prefixes = vec!["ibc".to_string()];
+            let archive_dir = tempfile::tempdir().expect("archive tempdir");
+            let pruned_dir = tempfile::tempdir().expect("pruned tempdir");
+
+            let archive = Storage::load_with_retention(
+                archive_dir.path().to_owned(),
+                prefixes.clone(),
+                RetentionPolicy::Archive,
+            )
+            .await
+            .expect("load archive");
+            let mut pruned = Storage::load_with_retention(
+                pruned_dir.path().to_owned(),
+                prefixes.clone(),
+                RetentionPolicy::KeepVersions(initial_keep),
+            )
+            .await
+            .expect("load pruned");
+
+            let mut pinned_snaps: Vec<(Snapshot, RootHash, Vec<(String, Option<Vec<u8>>)>)> =
+                Vec::new();
+
+            for (height, block) in blocks.iter().enumerate() {
+                if let Some(new_policy_opt) = block.reopen_policy {
+                    // Verify and drop pinned RocksDB snapshots before releasing the DB lock.
+                    for (snap, expected_root, expected_vals) in pinned_snaps.drain(..) {
+                        assert_eq!(
+                            snap.root_hash().await.expect("pinned root hash"),
+                            expected_root,
+                            "pinned snapshot root hash corrupted at version {}",
+                            snap.version()
+                        );
+                        for (k, expected_v) in expected_vals {
+                            assert_eq!(
+                                snap.get_raw(&k).await.expect("pinned read"),
+                                expected_v,
+                                "pinned snapshot value corrupted for {k} at version {}",
+                                snap.version()
+                            );
+                        }
+                    }
+                    pruned.release().await;
+                    let policy = match new_policy_opt {
+                        Some(k) => RetentionPolicy::KeepVersions(k),
+                        None => RetentionPolicy::Archive,
+                    };
+                    pruned = Storage::load_with_retention(
+                        pruned_dir.path().to_owned(),
+                        prefixes.clone(),
+                        policy,
+                    )
+                    .await
+                    .expect("reopen pruned");
+                }
+
+                let mut d_a = StateDelta::new(archive.latest_snapshot());
+                let mut d_p = StateDelta::new(pruned.latest_snapshot());
+                for op in &block.ops {
+                    apply_fuzz_op(&mut d_a, op);
+                    apply_fuzz_op(&mut d_p, op);
+                }
+
+                let r_a = archive.commit(d_a).await.expect("commit archive");
+                let r_p = pruned.commit(d_p).await.expect("commit pruned");
+                assert_eq!(r_p, r_a, "root hash divergence at height {height}");
+                assert_eq!(pruned.latest_version(), archive.latest_version());
+
+                let s_a = archive.latest_snapshot();
+                let s_p = pruned.latest_snapshot();
+
+                let mut snap_vals = Vec::new();
+                for k in 0u8..12 {
+                    let key = format!("k/{k:02}");
+                    let va = s_a.get_raw(&key).await.expect("read archive utf8");
+                    let vp = s_p.get_raw(&key).await.expect("read pruned utf8");
+                    assert_eq!(vp, va, "utf8 mismatch for {key} at height {height}");
+                    if block.pin_snapshot && k < 4 {
+                        snap_vals.push((key, vp));
+                    }
+                }
+                for k in 0u8..6 {
+                    let key = vec![0xfe, 0x00, k];
+                    let va = s_a.get_raw_bytes(&key).await.expect("read archive bytes");
+                    let vp = s_p.get_raw_bytes(&key).await.expect("read pruned bytes");
+                    assert_eq!(vp, va, "bytes mismatch for {k} at height {height}");
+                }
+                for k in 0u8..6 {
+                    let key = format!("ibc/{k:02}");
+                    let va = s_a.get_raw(&key).await.expect("read archive ibc");
+                    let vp = s_p.get_raw(&key).await.expect("read pruned ibc");
+                    assert_eq!(vp, va, "substore mismatch for {key} at height {height}");
+                }
+                for k in 0u8..8 {
+                    let key = format!("nv/{k:02}");
+                    let va = s_a
+                        .nonverifiable_get_raw(key.as_bytes())
+                        .await
+                        .expect("read archive nv");
+                    let vp = s_p
+                        .nonverifiable_get_raw(key.as_bytes())
+                        .await
+                        .expect("read pruned nv");
+                    assert_eq!(vp, va, "nonverifiable mismatch for {key} at height {height}");
+                }
+
+                if block.pin_snapshot {
+                    pinned_snaps.push((s_p, r_p, snap_vals));
+                }
+            }
+
+            // Every pinned historical snapshot must retain its exact root hash and values.
+            for (snap, expected_root, expected_vals) in pinned_snaps {
+                assert_eq!(
+                    snap.root_hash().await.expect("pinned root hash"),
+                    expected_root,
+                    "pinned snapshot root hash corrupted at version {}",
+                    snap.version()
+                );
+                for (k, expected_v) in expected_vals {
+                    assert_eq!(
+                        snap.get_raw(&k).await.expect("pinned read"),
+                        expected_v,
+                        "pinned snapshot value corrupted for {k} at version {}",
+                        snap.version()
+                    );
+                }
+            }
+
+            // Proof generation check (existence or non-existence) on non-empty final state.
+            let final_s = pruned.latest_snapshot();
+            if final_s.root_hash().await.expect("final root") != RootHash([0u8; 32]) {
+                let (_v, proof_0) = final_s
+                    .get_with_proof(b"k/00".to_vec())
+                    .await
+                    .expect("proof k/00");
+                assert!(!proof_0.proofs.is_empty());
+                let (absent, proof_absent) = final_s
+                    .get_with_proof(b"never/written".to_vec())
+                    .await
+                    .expect("proof absent");
+                assert!(absent.is_none());
+                assert!(!proof_absent.proofs.is_empty());
+            }
+            drop(final_s);
+
+            // Drop all snapshots before release() to avoid lingering Arcs.
+            pruned.release().await;
+            archive.release().await;
+        });
+    }
+}
+
+#[cfg(feature = "migration")]
+#[tokio::test]
+async fn online_pruning_commit_in_place_after_delete() -> anyhow::Result<()> {
+    let archive = TempStorage::new_with_retention(RetentionPolicy::Archive).await?;
+    let pruned = TempStorage::new_with_retention(RetentionPolicy::KeepVersions(2)).await?;
+
+    for step in 0u64..5 {
+        let mut d_a = StateDelta::new(archive.latest_snapshot());
+        let mut d_p = StateDelta::new(pruned.latest_snapshot());
+        d_a.put_raw("anchor".to_string(), b"keep-tree-nonempty".to_vec());
+        d_p.put_raw("anchor".to_string(), b"keep-tree-nonempty".to_vec());
+        d_a.put_raw("mig/k".to_string(), format!("init-{step}").into_bytes());
+        d_p.put_raw("mig/k".to_string(), format!("init-{step}").into_bytes());
+        assert_eq!(archive.commit(d_a).await?, pruned.commit(d_p).await?);
+    }
+
+    // Delete "mig/k" at version 5 (records STALE_TAG_VALUE_DELETED at v=5 in pruned).
+    {
+        let mut d_a = StateDelta::new(archive.latest_snapshot());
+        let mut d_p = StateDelta::new(pruned.latest_snapshot());
+        d_a.delete("mig/k".to_string());
+        d_p.delete("mig/k".to_string());
+        assert_eq!(archive.commit(d_a).await?, pruned.commit(d_p).await?);
+        assert_eq!(pruned.latest_version(), 5);
+    }
+
+    // Resurrect "mig/k" at version 5 via in-place migration commit.
+    {
+        let mut d_a = StateDelta::new(archive.latest_snapshot());
+        let mut d_p = StateDelta::new(pruned.latest_snapshot());
+        d_a.put_raw("mig/k".to_string(), b"resurrected".to_vec());
+        d_p.put_raw("mig/k".to_string(), b"resurrected".to_vec());
+        let r_a = archive.commit_in_place(d_a).await?;
+        let r_p = pruned.commit_in_place(d_p).await?;
+        assert_eq!(r_p, r_a);
+    }
+
+    // Advance well past cutoff >= 5; the invalidated stale delete marker must NOT wipe "mig/k".
+    for step in 6u64..16 {
+        let mut d_a = StateDelta::new(archive.latest_snapshot());
+        let mut d_p = StateDelta::new(pruned.latest_snapshot());
+        d_a.put_raw("other".to_string(), format!("{step}").into_bytes());
+        d_p.put_raw("other".to_string(), format!("{step}").into_bytes());
+        let r_a = archive.commit(d_a).await?;
+        let r_p = pruned.commit(d_p).await?;
+        assert_eq!(r_p, r_a, "root hash mismatch at step {step}");
+        assert_eq!(
+            pruned.latest_snapshot().get_raw("mig/k").await?,
+            Some(b"resurrected".to_vec()),
+            "resurrected key wiped at step {step}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn online_pruning_interop_with_offline_prune_and_substores() -> anyhow::Result<()> {
+    let prefixes = vec!["ibc-data".to_string()];
+    let src_dir = tempfile::tempdir()?;
+    let dst_dir = tempfile::tempdir()?;
+
+    let (expected_version, expected_root) = {
+        let s = Storage::load_with_retention(
+            src_dir.path().to_owned(),
+            prefixes.clone(),
+            RetentionPolicy::KeepVersions(4),
+        )
+        .await?;
+        for step in 0u64..40 {
+            let mut d = StateDelta::new(s.latest_snapshot());
+            d.put_raw(format!("m/{}", step % 5), format!("m-{step}").into_bytes());
+            if step % 3 == 0 {
+                d.put_raw("ibc-data/c/0".to_string(), format!("i-{step}").into_bytes());
+            }
+            s.commit(d).await?;
+        }
+        let v = s.latest_version();
+        let r = s.latest_snapshot().root_hash().await?;
+        s.release().await;
+        (v, r)
+    };
+
+    let cf_names = DB::list_cf(&Options::default(), src_dir.path())?;
+    assert!(cf_names.iter().any(|c| c == "substore--jmt-stale"));
+    assert!(cf_names.iter().any(|c| c == "substore-ibc-data-jmt-stale"));
+
+    // Mirror pd migrate prune: skip rebuilt JMT CFs plus every *-jmt-stale CF.
+    let mut rebuilt = vec![
+        "substore--jmt".to_string(),
+        "substore--jmt-values".to_string(),
+    ];
+    for cf_name in &cf_names {
+        if cf_name.ends_with("-jmt-stale") && !rebuilt.iter().any(|r| r == cf_name) {
+            rebuilt.push(cf_name.clone());
+        }
+    }
+
+    let old_storage = Storage::load(src_dir.path().to_owned(), prefixes.clone()).await?;
+    let old_snap = old_storage.latest_snapshot();
+    let new_storage = Storage::load(dst_dir.path().to_owned(), prefixes.clone()).await?;
+    let cfg = PruneConfig::default();
+    let report = prune_main_substore(&old_storage, old_snap, &new_storage, expected_version, &cfg)?;
+    assert_eq!(report.root, expected_root);
+    copy_column_families(&old_storage.db(), &new_storage.db(), &cf_names, &rebuilt)?;
+    verify_column_families(&old_storage.db(), &new_storage.db(), &cf_names, &rebuilt)?;
+    new_storage.release().await;
+    old_storage.release().await;
+
+    let reopened = Storage::load(dst_dir.path().to_owned(), prefixes).await?;
+    assert_eq!(reopened.latest_version(), expected_version);
+    assert_eq!(reopened.latest_snapshot().root_hash().await?, expected_root);
+    assert_eq!(
+        reopened.latest_snapshot().get_raw("ibc-data/c/0").await?,
+        Some(b"i-39".to_vec())
+    );
+    reopened.release().await;
+
+    Ok(())
+}
