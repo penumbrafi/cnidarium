@@ -1,4 +1,4 @@
-use crate::Storage;
+use crate::{RetentionPolicy, Storage};
 use std::ops::Deref;
 use tempfile::TempDir;
 
@@ -33,10 +33,29 @@ impl TempStorage {
         Ok(TempStorage { inner, _dir: dir })
     }
 
+    pub async fn new_with_retention(retention: RetentionPolicy) -> anyhow::Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let db_filepath = dir.path().join("storage.db");
+        let inner = Storage::load_with_retention(db_filepath.clone(), vec![], retention).await?;
+
+        Ok(TempStorage { inner, _dir: dir })
+    }
+
     pub async fn new_with_prefixes(prefixes: Vec<String>) -> anyhow::Result<Self> {
         let dir = tempfile::tempdir()?;
         let db_filepath = dir.path().join("storage.db");
         let inner = Storage::load(db_filepath.clone(), prefixes).await?;
+
+        Ok(TempStorage { inner, _dir: dir })
+    }
+
+    pub async fn new_with_prefixes_and_retention(
+        prefixes: Vec<String>,
+        retention: RetentionPolicy,
+    ) -> anyhow::Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let db_filepath = dir.path().join("storage.db");
+        let inner = Storage::load_with_retention(db_filepath.clone(), prefixes, retention).await?;
 
         Ok(TempStorage { inner, _dir: dir })
     }

@@ -12,9 +12,17 @@ use jmt::{
 use rocksdb::{ColumnFamily, IteratorMode, ReadOptions};
 use tracing::Span;
 
-use crate::{snapshot::RocksDbSnapshot, Cache};
+use crate::{snapshot::RocksDbSnapshot, Cache, RetentionPolicy};
 
 use jmt::storage::TreeWriter;
+
+/// Stale-index record tags stored in `substore-{prefix}-jmt-stale`.
+/// Key layout: `BE(stale_since_version: u64) || tag: u8 || payload`.
+const STALE_TAG_NODE: u8 = 0;
+const STALE_TAG_VALUE_UPDATED: u8 = 1;
+const STALE_TAG_VALUE_DELETED: u8 = 2;
+/// Cap per-commit online pruning work so block commit latency stays O(1).
+const MAX_PRUNE_ENTRIES_PER_COMMIT: usize = 2048;
 
 /// Specifies the configuration of a substore, which is a prefixed subset of
 /// the main store with its own merkle tree, nonverifiable data, preimage index, etc.
@@ -47,6 +55,11 @@ pub struct SubstoreConfig {
     /// part of consensus.
     /// maps: arbitrary keys to arbitrary values.
     cf_nonverifiable: String,
+    /// name: "substore-{prefix}-jmt-stale"
+    /// role: version-ordered stale-index for online JMT pruning. Only opened when
+    /// `RetentionPolicy::KeepVersions` is enabled or the CF already exists on disk.
+    /// maps: `BE(stale_since_version) || tag || payload` to empty value.
+    cf_jmt_stale: String,
 }
 
 impl SubstoreConfig {
@@ -58,6 +71,7 @@ impl SubstoreConfig {
             cf_jmt_values: format!("substore-{}-jmt-values", prefix),
             cf_jmt_keys_by_keyhash: format!("substore-{}-jmt-keys-by-keyhash", prefix),
             cf_nonverifiable: format!("substore-{}-nonverifiable", prefix),
+            cf_jmt_stale: format!("substore-{}-jmt-stale", prefix),
             prefix_with_delimiter: format!("{}/", prefix),
             prefix,
         }
@@ -121,6 +135,14 @@ impl SubstoreConfig {
                 column, self.prefix
             )
         })
+    }
+
+    pub fn cf_jmt_stale_name(&self) -> &str {
+        &self.cf_jmt_stale
+    }
+
+    pub fn cf_jmt_stale_opt<'s>(&self, db_handle: &'s Arc<rocksdb::DB>) -> Option<&'s ColumnFamily> {
+        db_handle.cf_handle(self.cf_jmt_stale.as_str())
     }
 
     pub fn latest_version_from_db(
@@ -372,6 +394,7 @@ impl SubstoreStorage {
         mut write_batch: rocksdb::WriteBatch,
         write_version: jmt::Version,
         perform_migration: bool,
+        retention: RetentionPolicy,
     ) -> Result<(RootHash, rocksdb::WriteBatch)> {
         let span = Span::current();
 
@@ -449,6 +472,130 @@ impl SubstoreStorage {
                                     write_batch.delete_cf(cf_nonverifiable, k);
                                 }
                             };
+                        }
+
+                        if !perform_migration && write_version != u64::MAX {
+                            if let RetentionPolicy::KeepVersions(keep_versions) = retention {
+                                let cf_jmt_stale = self
+                                    .substore_snapshot
+                                    .config
+                                    .cf_jmt_stale_opt(&self.substore_snapshot.db)
+                                    .expect("jmt-stale column family must be opened when KeepVersions is active");
+
+                                // 1. Record newly-stale JMT nodes and written/deleted value keyhashes.
+                                for stale_node in &batch.stale_node_index_batch {
+                                    let encoded_node_key =
+                                        DbNodeKey::encode_from_node_key(&stale_node.node_key)?;
+                                    let mut stale_key =
+                                        Vec::with_capacity(9 + encoded_node_key.len());
+                                    stale_key.extend_from_slice(
+                                        &stale_node.stale_since_version.to_be_bytes(),
+                                    );
+                                    stale_key.push(STALE_TAG_NODE);
+                                    stale_key.extend_from_slice(&encoded_node_key);
+                                    write_batch.put_cf(cf_jmt_stale, stale_key, []);
+                                }
+
+                                for ((version, key_hash), some_value) in batch.node_batch.values() {
+                                    let tag = if some_value.is_some() {
+                                        STALE_TAG_VALUE_UPDATED
+                                    } else {
+                                        STALE_TAG_VALUE_DELETED
+                                    };
+                                    let mut stale_key = Vec::with_capacity(41);
+                                    stale_key.extend_from_slice(&version.to_be_bytes());
+                                    stale_key.push(tag);
+                                    stale_key.extend_from_slice(&key_hash.0);
+                                    write_batch.put_cf(cf_jmt_stale, stale_key, []);
+                                }
+
+                                // 2. Drain already-committed stale entries at or below `cutoff`
+                                // using the pre-commit RocksDB snapshot so intra-batch writes are
+                                // never touched until a subsequent commit.
+                                let cutoff = write_version.saturating_sub(keep_versions);
+                                let mut pruned = 0usize;
+                                let stale_iter = self
+                                    .substore_snapshot
+                                    .rocksdb_snapshot
+                                    .iterator_cf(cf_jmt_stale, IteratorMode::Start);
+                                for item in stale_iter {
+                                    if pruned >= MAX_PRUNE_ENTRIES_PER_COMMIT {
+                                        break;
+                                    }
+                                    let (raw_key, _) = item?;
+                                    if raw_key.len() < 9 {
+                                        tracing::warn!(
+                                            len = raw_key.len(),
+                                            "skipping malformed jmt-stale entry"
+                                        );
+                                        write_batch.delete_cf(cf_jmt_stale, &raw_key);
+                                        pruned += 1;
+                                        continue;
+                                    }
+                                    let version_bytes: [u8; 8] = raw_key[0..8]
+                                        .try_into()
+                                        .expect("slice length checked to be >= 9");
+                                    let entry_version = u64::from_be_bytes(version_bytes);
+                                    if entry_version > cutoff {
+                                        break;
+                                    }
+                                    let tag = raw_key[8];
+                                    let payload = &raw_key[9..];
+                                    match tag {
+                                        STALE_TAG_NODE => {
+                                            write_batch.delete_cf(cf_jmt, payload);
+                                        }
+                                        STALE_TAG_VALUE_UPDATED => {
+                                            if payload.len() == 32 && entry_version > 0 {
+                                                let mut lower_bound = Vec::with_capacity(40);
+                                                lower_bound.extend_from_slice(payload);
+                                                lower_bound.extend_from_slice(&0u64.to_be_bytes());
+                                                let mut upper_bound = Vec::with_capacity(40);
+                                                upper_bound.extend_from_slice(payload);
+                                                upper_bound
+                                                    .extend_from_slice(&entry_version.to_be_bytes());
+                                                write_batch.delete_range_cf(
+                                                    cf_jmt_values,
+                                                    lower_bound,
+                                                    upper_bound,
+                                                );
+                                            }
+                                        }
+                                        STALE_TAG_VALUE_DELETED => {
+                                            if payload.len() == 32 {
+                                                let mut lower_bound = Vec::with_capacity(40);
+                                                lower_bound.extend_from_slice(payload);
+                                                lower_bound.extend_from_slice(&0u64.to_be_bytes());
+                                                let mut upper_bound = Vec::with_capacity(40);
+                                                upper_bound.extend_from_slice(payload);
+                                                upper_bound.extend_from_slice(
+                                                    &entry_version.saturating_add(1).to_be_bytes(),
+                                                );
+                                                write_batch.delete_range_cf(
+                                                    cf_jmt_values,
+                                                    lower_bound,
+                                                    upper_bound,
+                                                );
+                                            }
+                                        }
+                                        other => {
+                                            tracing::warn!(
+                                                tag = other,
+                                                "skipping unknown jmt-stale tag"
+                                            );
+                                        }
+                                    }
+                                    write_batch.delete_cf(cf_jmt_stale, &raw_key);
+                                    pruned += 1;
+                                }
+                                tracing::trace!(
+                                    substore = ?self.substore_snapshot.config.prefix,
+                                    write_version,
+                                    cutoff,
+                                    pruned,
+                                    "online JMT prune step"
+                                );
+                            }
                         }
 
                         Ok((root_hash, write_batch))

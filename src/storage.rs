@@ -32,6 +32,18 @@ impl std::fmt::Debug for Storage {
     }
 }
 
+/// Controls how many historical JMT versions [`Storage`] retains.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RetentionPolicy {
+    /// Keep all historical JMT versions forever (archive / indexer nodes).
+    #[default]
+    Archive,
+    /// Retain the most recent `u64` historical JMT versions per substore and
+    /// prune older stale JMT nodes and superseded value rows online during
+    /// commit. Non-verifiable data (e.g. `compactblock/*`) is never pruned.
+    KeepVersions(u64),
+}
+
 // A private inner element to prevent the `TreeWriter` implementation
 // from leaking outside of this crate.
 struct Inner {
@@ -40,6 +52,7 @@ struct Inner {
     changes_rx: watch::Receiver<(jmt::Version, Arc<Cache>)>,
     snapshots: RwLock<SnapshotCache>,
     multistore_config: MultistoreConfig,
+    retention: RetentionPolicy,
     /// A handle to the dispatcher task.
     /// This is used by `Storage::release` to wait for the task to terminate.
     jh_dispatcher: Option<tokio::task::JoinHandle<()>>,
@@ -47,8 +60,18 @@ struct Inner {
 }
 
 impl Storage {
-    /// Loads a storage instance from the given path, initializing it if necessary.
+    /// Loads a storage instance from the given path, initializing it if necessary,
+    /// with the default [`RetentionPolicy::Archive`].
     pub async fn load(path: PathBuf, default_prefixes: Vec<String>) -> Result<Self> {
+        Self::load_with_retention(path, default_prefixes, RetentionPolicy::Archive).await
+    }
+
+    /// Loads a storage instance from the given path with the specified [`RetentionPolicy`].
+    pub async fn load_with_retention(
+        path: PathBuf,
+        default_prefixes: Vec<String>,
+        retention: RetentionPolicy,
+    ) -> Result<Self> {
         let span = Span::current();
         let db_path = path.clone();
         // initializing main storage instance.
@@ -96,11 +119,11 @@ impl Storage {
         })
         .await?;
 
-        Storage::init(db_path, prefixes).await
+        Storage::init_with_retention(db_path, prefixes, retention).await
     }
 
-    /// Initializes a new storage instance at the given path. Takes a list of default prefixes
-    /// to initialize the storage configuration with.
+    /// Initializes a new storage instance at the given path with [`RetentionPolicy::Archive`].
+    /// Takes a list of default prefixes to initialize the storage configuration with.
     /// Here is a high-level overview of the initialization process:
     /// 1. Create a new RocksDB instance at the given path.
     /// 2. Read the prefix list and create a [`SubstoreConfig`] for each prefix.
@@ -108,6 +131,15 @@ impl Storage {
     /// 4. Initialize the substore cache with the latest version of each substore.
     /// 5. Spawn a dispatcher task that forwards new snapshots to subscribers.
     pub async fn init(path: PathBuf, prefixes: Vec<String>) -> Result<Self> {
+        Self::init_with_retention(path, prefixes, RetentionPolicy::Archive).await
+    }
+
+    /// Initializes a new storage instance at the given path with the specified [`RetentionPolicy`].
+    pub async fn init_with_retention(
+        path: PathBuf,
+        prefixes: Vec<String>,
+        retention: RetentionPolicy,
+    ) -> Result<Self> {
         let span = Span::current();
 
         tokio::task
@@ -136,7 +168,7 @@ impl Storage {
                     let mut columns: Vec<&String> = main_store.columns().collect();
                     columns.append(&mut substore_columns);
 
-                    tracing::info!(?path, "opening rocksdb");
+                    tracing::info!(?path, ?retention, "opening rocksdb");
                     let cf_config_string = "config".to_string();
                     // RocksDB setup: define options, collect all the columns, and open the database.
                     // Each substore defines a prefix and its own set of columns.
@@ -144,9 +176,23 @@ impl Storage {
                     let mut opts = Options::default();
                     opts.create_if_missing(true);
                     opts.create_missing_column_families(true);
-                    columns.push(&cf_config_string);
+                    let existing_cfs = DB::list_cf(&opts, path.clone()).unwrap_or_default();
+                    let need_stale_cf = |cf_name: &str| {
+                        matches!(retention, RetentionPolicy::KeepVersions(_))
+                            || existing_cfs.iter().any(|c| c == cf_name)
+                    };
+                    let mut owned_columns: Vec<String> = columns.into_iter().cloned().collect();
+                    if need_stale_cf(main_store.cf_jmt_stale_name()) {
+                        owned_columns.push(main_store.cf_jmt_stale_name().to_string());
+                    }
+                    for substore_config in &substore_configs {
+                        if need_stale_cf(substore_config.cf_jmt_stale_name()) {
+                            owned_columns.push(substore_config.cf_jmt_stale_name().to_string());
+                        }
+                    }
+                    owned_columns.push(cf_config_string);
 
-                    let db = DB::open_cf(&opts, path, columns)?;
+                    let db = DB::open_cf(&opts, path, owned_columns)?;
                     let shared_db = Arc::new(db);
 
                     // Initialize the substore cache with the latest version of each substore.
@@ -223,12 +269,18 @@ impl Storage {
                         snapshot_rx,
                         changes_rx,
                         multistore_config,
+                        retention,
                         snapshots,
                         db: shared_db,
                     })))
                 })
             })
             .await?
+    }
+
+    /// Returns the configured [`RetentionPolicy`] for this storage instance.
+    pub fn retention_policy(&self) -> RetentionPolicy {
+        self.0.retention
     }
 
     /// Returns the latest version (block height) of the tree recorded by the
@@ -374,7 +426,13 @@ impl Storage {
 
             // Commit the substore and collect its root hash
             let (root_hash, substore_batch) = substore_storage
-                .commit(changeset, write_batch, new_version, perform_migration)
+                .commit(
+                    changeset,
+                    write_batch,
+                    new_version,
+                    perform_migration,
+                    self.0.retention,
+                )
                 .await?;
             write_batch = substore_batch;
 
@@ -423,7 +481,13 @@ impl Storage {
         };
 
         let (global_root_hash, write_batch) = main_store_storage
-            .commit(main_store_changes, write_batch, version, perform_migration)
+            .commit(
+                main_store_changes,
+                write_batch,
+                version,
+                perform_migration,
+                self.0.retention,
+            )
             .await?;
         tracing::debug!(
             ?global_root_hash,

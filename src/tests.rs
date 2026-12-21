@@ -1,6 +1,8 @@
 use crate::*;
 use futures::StreamExt;
 
+mod online_pruning;
+
 /// Checks that deleting a nonexistent key behaves as expected (no errors, it's already gone)
 #[tokio::test]
 async fn delete_nonexistent_key() -> anyhow::Result<()> {
